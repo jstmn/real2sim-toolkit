@@ -8,7 +8,8 @@ outside the container (e.g. in the `uv` venv) and talks to this server over gRPC
 The server holds a single active tracked object at a time: `Register` (re)initializes it from
 its first frame, and subsequent `Track` calls refine that pose frame-to-frame until the next
 `Register` call replaces it -- this mirrors `FoundationPoseTracker` itself, just remoted over
-gRPC. Model weights (scorer/refiner) and the CUDA rasterizer context are loaded once at server
+gRPC. To track several objects at once, run one server per object, each on its own `--port`
+(and `--debug-dir`); each frees its registration's peak GPU memory after `Register`. Model weights (scorer/refiner) and the CUDA rasterizer context are loaded once at server
 startup and reused across every `Register` call, so switching to a new mesh/video doesn't pay
 that cost again.
 
@@ -24,6 +25,7 @@ from concurrent import futures
 
 import grpc
 import numpy as np
+import torch
 import tyro
 
 from r2st.cutie_tracker import load_cutie_model
@@ -87,6 +89,9 @@ class PoseTrackingServicer(pose_tracking_pb2_grpc.PoseTrackingServicer):
             )
             pose_cam = tracker.register(color_rgb, depth_m, mask, K, iteration=request.iteration)
             self._tracker = tracker
+            # Registration scores hundreds of pose hypotheses at once (~4 GB at VGA); give that memory back, so
+            # several servers (one per tracked object) fit on one GPU next to the client's own models.
+            torch.cuda.empty_cache()
         print(f"[pose_server] Registered mesh '{request.mesh_path}' pose_t={pose_cam[:3, 3]}")
         return pose_tracking_pb2.PoseResponse(pose_cam=codec.encode_pose(pose_cam))
 
