@@ -90,7 +90,7 @@ class CutieTracker:
             output_prob = self._processor.step(frame_tensor, mask_tensor, objects=objects)
             mask_np = self._processor.output_prob_to_mask(output_prob, segment_threshold=self.segment_threshold)
             mask_np = mask_np.cpu().numpy()
-        torch.cuda.empty_cache()
+        # torch.cuda.empty_cache()  # off: ~4 ms per frame (a device sync + re-allocating Cutie's tensors)
         return _mask_to_bbox_xywh(mask_np, self.erosion_size)
 
     def track(self, color_rgb: np.ndarray) -> tuple[int, int, int, int] | None:
@@ -105,5 +105,5 @@ class CutieTracker:
             output_prob = self._processor.step(frame_tensor)
             mask_np = self._processor.output_prob_to_mask(output_prob, segment_threshold=self.segment_threshold)
             mask_np = mask_np.cpu().numpy()
-        torch.cuda.empty_cache()
+        # torch.cuda.empty_cache()  # off: ~4 ms per frame (a device sync + re-allocating Cutie's tensors)
         return _mask_to_bbox_xywh(mask_np, self.erosion_size)
