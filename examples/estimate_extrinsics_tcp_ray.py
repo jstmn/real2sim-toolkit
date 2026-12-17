@@ -178,26 +178,33 @@ def parse_codex_model_id(model_id: str) -> tuple[str, str | None]:
     parts = model_id.removeprefix(CODEX_MODEL_PREFIX).split(":")
     assert len(parts) in (1, 2) and all(parts), f"model_id={model_id!r}: {expected}"
     effort = parts[1] if len(parts) == 2 else None
-    assert effort is None or effort in CODEX_REASONING_EFFORTS, (
-        f"model_id={model_id!r}: effort {effort!r} is not one of {CODEX_REASONING_EFFORTS}"
-    )
+    assert (
+        effort is None or effort in CODEX_REASONING_EFFORTS
+    ), f"model_id={model_id!r}: effort {effort!r} is not one of {CODEX_REASONING_EFFORTS}"
     return parts[0], effort
 
 
-def codex_reply(model_id: str, prompt: str, image: np.ndarray, output_schema: dict) -> str:
-    """One `codex exec` turn (read-only sandbox, no saved session) on its ChatGPT login: `prompt` on stdin, `image`
-    (HxWx3 uint8 RGB) attached as a PNG. Returns codex's final message, which follows `output_schema`
+def codex_reply(model_id: str, prompt: str, images: list[np.ndarray], output_schema: dict) -> str:
+    """One `codex exec` turn (read-only sandbox, no saved session) on its ChatGPT login: `prompt` on stdin, `images`
+    (each HxWx3 uint8 RGB) attached as PNGs, in order. Returns codex's final message, which follows `output_schema`
     (`--output-schema`, OpenAI strict structured outputs)."""
     model, reasoning_effort = parse_codex_model_id(model_id)
     assert shutil.which("codex") is not None, "the codex CLI is not on PATH"
-    assert image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8, f"image: {image.shape} {image.dtype}"
+    assert images, "codex_reply needs at least one image"
+    for image in images:
+        assert (
+            image.ndim == 3 and image.shape[2] == 3 and image.dtype == np.uint8
+        ), f"image: {image.shape} {image.dtype}"
     with tempfile.TemporaryDirectory(prefix="r2st_codex_") as tmp:
         folder = pathlib.Path(tmp)
-        image_path, reply_path, schema_path = folder / "image.png", folder / "reply.txt", folder / "schema.json"
-        Image.fromarray(image).save(image_path)
+        reply_path, schema_path = folder / "reply.txt", folder / "schema.json"
+        image_paths = [folder / f"image_{i}.png" for i in range(len(images))]
+        for image, image_path in zip(images, image_paths, strict=True):
+            Image.fromarray(image).save(image_path)
         schema_path.write_text(json.dumps(output_schema))
         command = ["codex", "exec", "-m", model, "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral"]
-        command += [f"--image={image_path}", "-C", str(folder), "-o", str(reply_path)]
+        command += [f"--image={image_path}" for image_path in image_paths]
+        command += ["-C", str(folder), "-o", str(reply_path)]
         command += ["--output-schema", str(schema_path)]
         if reasoning_effort is not None:
             command += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
@@ -218,7 +225,7 @@ def query_fingertips(vlm_model: str, rgb: np.ndarray) -> dict:
     "left_finger_confidence": c, "right_finger_confidence": c (0 to 1)}."""
     H, W = rgb.shape[:2]
     prompt = _VLM_PROMPT.format(width=W, height=H, width_max=W - 1, height_max=H - 1)
-    return json.loads(codex_reply(vlm_model, prompt, rgb, _VLM_SCHEMA))
+    return json.loads(codex_reply(vlm_model, prompt, [rgb], _VLM_SCHEMA))
 
 
 def fingertips_for_frame(
@@ -269,8 +276,16 @@ def draw_fingertips(
     for xy, conf in zip((left, right), confidence, strict=True):
         p = _px(xy)
         cv2.circle(img, p, 4, _GREEN_BGR, -1, cv2.LINE_AA)
-        cv2.putText(img, f"({xy[0]:.0f}, {xy[1]:.0f}) conf {conf:.2f}", (p[0] + 6, p[1] - 6),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, _GREEN_BGR, 1, cv2.LINE_AA)
+        cv2.putText(
+            img,
+            f"({xy[0]:.0f}, {xy[1]:.0f}) conf {conf:.2f}",
+            (p[0] + 6, p[1] - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            _GREEN_BGR,
+            1,
+            cv2.LINE_AA,
+        )
     cv2.circle(img, _px(tcp_px), 8, _RED_BGR, 2, cv2.LINE_AA)
     return img
 
@@ -345,8 +360,13 @@ def visualize_result(
     MeshUtils.add_xy_grid(server)
     urdf_vis = ViserUrdf(server, robot._yourdfpy_model, root_node_name="/robot")
     frustum = server.scene.add_camera_frustum(
-        "/camera", fov=float(2.0 * np.arctan(H / (2.0 * K[1, 1]))), aspect=W / H, scale=0.06,
-        image=overlays_rgb[0], wxyz=mat2quat(R), position=t,
+        "/camera",
+        fov=float(2.0 * np.arctan(H / (2.0 * K[1, 1]))),
+        aspect=W / H,
+        scale=0.06,
+        image=overlays_rgb[0],
+        wxyz=mat2quat(R),
+        position=t,
     )
     pcd = server.scene.add_point_cloud("/pcd", points=np.zeros((1, 3), np.float32), colors=(0, 0, 0), point_size=0.003)
     for i, frame in enumerate(used_idx.tolist()):
