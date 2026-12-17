@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import json
 import pathlib
 import shutil
@@ -19,8 +20,6 @@ from r2st.constants import get_color_intrinsics
 from r2st.extrinsics import (
     T_to_vec,
     log_elapsed,
-    optimization_frames_dir,
-    pose_from_xyz_wxyz,
     vec_to_T,
     write_extrinsics_yaml,
 )
@@ -34,24 +33,23 @@ Estimate a camera's extrinsics (robot-base T camera) from the gripper's TCP, as 
 2. Farthest-point samples --n-timesteps joint configurations (circular distance), as the other extrinsics scripts do.
 3. For each sampled frame, asks a VLM (through the Codex CLI, --vlm-model) for the pixel of the left and the right fingertip. The
    observed TCP pixel is their midpoint. Answers are cached as `frame_<i>.json` under
-   `<h5_dir>/<h5_stem>/tcp_vlm/<camera>__model=<vlm_model>/`, so a rerun does not query again, next to
-   `frame_<i>.png`: the frame with the answer drawn on it (as in `__vlm.png` below; or the reason it was dropped).
+   `<h5_dir>/<h5_stem>/tcp_vlm/<camera>__model=<vlm_model>__query=<prompt hash>/`, so a rerun does not query again, next to
+   `frame_<i>.png`: the frame with the answer drawn on it (or the reason it was dropped).
    Frames where the VLM can't see both fingertips are dropped.
 4. Forward kinematics (Jrl2) gives the TCP (`--tcp-link`, default `panda_hand_tcp`) in the robot base frame.
 5. Optimizes the 6-DoF camera pose so that each FK TCP lies on the camera ray through its observed TCP pixel: the
    residual is the TCP's perpendicular distance (m) to that ray, with a soft-L1 robust loss (--robust-scale-m). It
-   starts from --seed-pose, or else from a RANSAC PnP fit of the same pairs. Every frame the VLM labelled is used.
+   starts from a RANSAC PnP fit of the same pairs. Every frame the VLM labelled is used.
 6. Writes the extrinsics YAML (same fields as the other scripts, plus per-frame residuals) to --output-path.
 7. With --visualize, shows the result in viser (robot-base frame) until Ctrl-C, one used frame at a time (dropdown):
    the robot, that frame's depth (--visualize-depth-dataset, colored by RGB) placed with the estimated extrinsics, the
-   camera showing that frame's `__fit.png` overlay, and the ray from the camera origin through the VLM's TCP pixel (orange).
+   camera showing that frame's fit overlay (below), the ray from the camera origin through the VLM's TCP pixel (orange),
+   and a red segment from that ray to the frame's FK TCP: its residual.
    Every used frame's FK TCP is shown at once, as red spheres.
 
-Images under `<h5_dir>/<h5_stem>/optimization_intermediate_frames/<time>/`:
-  - `<camera>__frame_<i>__vlm.png`: the RGB frame, the VLM's fingertips as green dots with their pixel coordinates, and
-    the observed TCP (their midpoint) as a red circle.
-  - `<camera>__frame_<i>__fit.png`: the same, plus the FK TCP projected with the estimated extrinsics (blue cross) and
-    its ray distance.
+Fit overlays, rewritten on each run: `<h5_dir>/<h5_stem>/optimization_frames__tcp_ray/<camera>__frame_<i>.png`. The RGB
+frame, the VLM's fingertips as green dots with their pixel coordinates and confidence, the observed TCP (their
+midpoint) as a red circle, and the FK TCP projected with the estimated extrinsics (blue cross) with its ray distance.
 
 Needs the Codex CLI (`codex`) on PATH, logged in.
 
@@ -62,8 +60,7 @@ Needs the Codex CLI (`codex`) on PATH, logged in.
         --camera zed \
         --camera-model-id zed_vga \
         --n-timesteps 20 \
-        --output-path /home/jm/Desktop/data/Dec16_calibration_ZED__12-16-2026__15-05-43/extrinsics_zed.tcp_ray.yaml \
-        --seed-pose 0.9296 0.2276 0.1298 0.2800 -0.3911 -0.7200 0.5003
+        --output-path /home/jm/Desktop/data/Dec16_calibration_ZED__12-16-2026__15-05-43/extrinsics_zed.tcp_ray.yaml
 """
 
 _GREEN_BGR = (0, 220, 0)
@@ -75,7 +72,8 @@ Find the tip of each of the gripper's two fingers: the center of the inner pad a
 it would touch an object it grasps. "left" is the finger on the left side of the image, "right" the one on the right.
 Answer with pixel coordinates in this image: x from 0 (left edge) to {width_max} (right edge), y from 0 (top edge) to
 {height_max} (bottom edge). If the gripper is not in the image, or you cannot see both fingertips, set visible to
-false."""
+false.
+For each fingertip, give your confidence from 0 (a guess) to 1 (certain) that the point is on that finger's tip."""
 
 _VLM_SCHEMA = {
     "type": "object",
@@ -83,10 +81,15 @@ _VLM_SCHEMA = {
         "visible": {"type": "boolean"},
         "left_finger_xy": {"type": "array", "items": {"type": "number"}},
         "right_finger_xy": {"type": "array", "items": {"type": "number"}},
+        "left_finger_confidence": {"type": "number"},
+        "right_finger_confidence": {"type": "number"},
     },
-    "required": ["visible", "left_finger_xy", "right_finger_xy"],
+    "required": ["visible", "left_finger_xy", "right_finger_xy", "left_finger_confidence", "right_finger_confidence"],
     "additionalProperties": False,
 }
+
+# Cached answers are keyed on the prompt and schema, so changing either re-queries the VLM
+_VLM_QUERY_ID = hashlib.sha1((_VLM_PROMPT + json.dumps(_VLM_SCHEMA, sort_keys=True)).encode()).hexdigest()[:8]
 
 CODEX_MODEL_PREFIX = "codex:"
 CODEX_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
@@ -113,8 +116,8 @@ class Args:
     n_timesteps: int = 20
     """Number of furthest-apart joint configurations to label with the VLM."""
 
-    seed_pose: tuple[float, float, float, float, float, float, float] | None = None
-    """Initial robot-base camera pose: x y z qw qx qy qz. If unset, a RANSAC PnP fit of the TCP pixels is used."""
+    ignore_frame_idx: tuple[int, ...] = ()
+    """FPS-sampled frames to leave out (e.g. a bad VLM answer). Each must be one of the sampled frames."""
 
     vlm_model: str = "codex:gpt-6.3-astra"
     """VLM that marks the fingertips: `codex:<model>` or `codex:<model>:<reasoning effort>`, run with `codex exec`."""
@@ -130,7 +133,7 @@ class Args:
     # """Frames whose TCP is farther than this from its ray after a fit are dropped, and the fit is rerun."""
 
     pnp_ransac_reprojection_px: float = 15.0
-    """RANSAC inlier threshold (px) for the PnP fit used when --seed-pose is unset."""
+    """RANSAC inlier threshold (px) for the PnP fit that starts the optimization."""
 
     visualize: bool = False
     """After the fit, show one frame at a time in viser: robot, depth pointcloud, camera, TCP and its ray."""
@@ -163,7 +166,8 @@ def tcp_positions_base(robot, qpos: np.ndarray, tcp_link: str) -> np.ndarray:
 
 
 def vlm_cache_path(h5_path: pathlib.Path, camera: str, vlm_model: str, frame_idx: int) -> pathlib.Path:
-    return h5_path.parent / h5_path.stem / "tcp_vlm" / f"{camera}__model={vlm_model}" / f"frame_{frame_idx:05d}.json"
+    folder = h5_path.parent / h5_path.stem / "tcp_vlm" / f"{camera}__model={vlm_model}__query={_VLM_QUERY_ID}"
+    return folder / f"frame_{frame_idx:05d}.json"
 
 
 def parse_codex_model_id(model_id: str) -> tuple[str, str | None]:
@@ -210,7 +214,8 @@ def codex_reply(model_id: str, prompt: str, image: np.ndarray, output_schema: di
 
 
 def query_fingertips(vlm_model: str, rgb: np.ndarray) -> dict:
-    """The VLM's answer: {"visible": bool, "left_finger_xy": [x, y], "right_finger_xy": [x, y]} in pixels."""
+    """The VLM's answer: {"visible": bool, "left_finger_xy": [x, y], "right_finger_xy": [x, y] (pixels),
+    "left_finger_confidence": c, "right_finger_confidence": c (0 to 1)}."""
     H, W = rgb.shape[:2]
     prompt = _VLM_PROMPT.format(width=W, height=H, width_max=W - 1, height_max=H - 1)
     return json.loads(codex_reply(vlm_model, prompt, rgb, _VLM_SCHEMA))
@@ -218,8 +223,9 @@ def query_fingertips(vlm_model: str, rgb: np.ndarray) -> dict:
 
 def fingertips_for_frame(
     args: Args, frame_idx: int, rgb: np.ndarray
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """(left_xy, right_xy) pixels for one frame, from the cache or the VLM. None if not both are visible."""
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float]] | None:
+    """(left_xy, right_xy, (left_confidence, right_confidence)) for one frame, from the cache or the VLM. None if not
+    both are visible."""
     cache_path = vlm_cache_path(args.h5_path, args.camera, args.vlm_model, frame_idx)
     if cache_path.is_file():
         answer = json.loads(cache_path.read_text())
@@ -238,9 +244,10 @@ def fingertips_for_frame(
             print(colored(f"[warn] frame {frame_idx}: VLM answered an invalid pixel {answer}, dropping it", "yellow"))
             _write_dropped_overlay(overlay_path, rgb, f"VLM: invalid pixel {xy.tolist()}")
             return None
-    img = draw_fingertips(rgb, left, right, 0.5 * (left + right))
+    confidence = (float(answer["left_finger_confidence"]), float(answer["right_finger_confidence"]))
+    img = draw_fingertips(rgb, left, right, confidence, 0.5 * (left + right))
     assert cv2.imwrite(str(overlay_path), img), f"Failed to write {overlay_path}"
-    return left, right
+    return left, right, confidence
 
 
 def _write_dropped_overlay(path: pathlib.Path, rgb: np.ndarray, reason: str) -> None:
@@ -253,15 +260,17 @@ def _px(xy: np.ndarray) -> tuple[int, int]:
     return int(np.rint(xy[0])), int(np.rint(xy[1]))
 
 
-def draw_fingertips(rgb: np.ndarray, left: np.ndarray, right: np.ndarray, tcp_px: np.ndarray) -> np.ndarray:
-    """BGR copy of `rgb` with the fingertips as green dots labelled with their pixel coordinates, and the TCP pixel as a
-    red circle."""
+def draw_fingertips(
+    rgb: np.ndarray, left: np.ndarray, right: np.ndarray, confidence: tuple[float, float], tcp_px: np.ndarray
+) -> np.ndarray:
+    """BGR copy of `rgb` with the fingertips as green dots labelled with their pixel coordinates and the VLM's
+    confidence, and the TCP pixel as a red circle."""
     img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    for xy in (left, right):
+    for xy, conf in zip((left, right), confidence, strict=True):
         p = _px(xy)
         cv2.circle(img, p, 4, _GREEN_BGR, -1, cv2.LINE_AA)
-        cv2.putText(img, f"({xy[0]:.0f}, {xy[1]:.0f})", (p[0] + 6, p[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                    _GREEN_BGR, 1, cv2.LINE_AA)
+        cv2.putText(img, f"({xy[0]:.0f}, {xy[1]:.0f}) conf {conf:.2f}", (p[0] + 6, p[1] - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, _GREEN_BGR, 1, cv2.LINE_AA)
     cv2.circle(img, _px(tcp_px), 8, _RED_BGR, 2, cv2.LINE_AA)
     return img
 
@@ -296,7 +305,7 @@ def pnp_seed(K: np.ndarray, tcp_world: np.ndarray, tcp_px: np.ndarray, reproject
     ok, rvec, tvec, inliers = cv2.solvePnPRansac(
         tcp_world, tcp_px, K, None, reprojectionError=reprojection_px, flags=cv2.SOLVEPNP_SQPNP
     )
-    assert ok, "RANSAC PnP failed: pass --seed-pose"
+    assert ok, "RANSAC PnP failed"
     print(f"[info] PnP seed: {0 if inliers is None else len(inliers)}/{tcp_world.shape[0]} inliers")
     R_cam_world, _ = cv2.Rodrigues(rvec)
     T_cam_world = np.eye(4)
@@ -317,8 +326,9 @@ def visualize_result(
     overlays_rgb: list[np.ndarray],
 ) -> None:
     """Viser view of the final extrinsics in the robot-base frame, one used frame at a time (dropdown), until Ctrl-C:
-    the robot, the depth pointcloud, the camera and the ray from the camera origin through the VLM's TCP pixel. Every
-    used frame's FK TCP is always shown, as red spheres."""
+    the robot, the depth pointcloud, the camera, the ray from the camera origin through the VLM's TCP pixel, and a red
+    segment from that ray to the frame's FK TCP (its residual). Every used frame's FK TCP is always shown, as red
+    spheres."""
     import viser
     from viser.extras import ViserUrdf
 
@@ -342,6 +352,7 @@ def visualize_result(
     for i, frame in enumerate(used_idx.tolist()):
         server.scene.add_icosphere(f"/tcp/{frame}", radius=0.008, color=(255, 0, 0), position=tcp_world[i])
     ray = server.scene.add_line_segments("/ray", np.zeros((1, 2, 3)), colors=(255, 160, 0), line_width=3.0)
+    error = server.scene.add_line_segments("/ray_error", np.zeros((1, 2, 3)), colors=(255, 0, 0), line_width=4.0)
     frames = [str(f) for f in sorted(used_idx.tolist())]
     dropdown = server.gui.add_dropdown("frame", frames)
     play_button = server.gui.add_button("play sequence")
@@ -362,8 +373,10 @@ def visualize_result(
         frustum.image = overlays_rgb[i]
         # From the camera origin through the TCP pixel, to 0.15 m past the point closest to the FK TCP
         ray_world = R @ rays_cam[i]
-        length = max(float(np.dot(tcp_world[i] - t, ray_world)), 0.0) + 0.15
-        ray.points = np.stack([t, t + length * ray_world])[None]
+        closest = t + max(float(np.dot(tcp_world[i] - t, ray_world)), 0.0) * ray_world
+        ray.points = np.stack([t, closest + 0.15 * ray_world])[None]
+        # The residual: from that closest ray point to the FK TCP
+        error.points = np.stack([closest, tcp_world[i]])[None]
 
     dropdown.on_update(lambda _: show(int(dropdown.value)))
     show(int(dropdown.value))
@@ -399,23 +412,25 @@ def main(args: Args) -> None:
 
     fps_idx = np.asarray(farthest_point_sample_naive(qpos_all, args.n_timesteps, distance="circular"), dtype=np.int64)
     print(f"[info] FPS circular joint samples at RGB frames {fps_idx.tolist()}")
+    for frame_idx in args.ignore_frame_idx:
+        assert frame_idx in fps_idx, f"--ignore-frame-idx {frame_idx} is not an FPS-sampled frame: {fps_idx.tolist()}"
+    fps_idx = np.asarray([i for i in fps_idx.tolist() if i not in args.ignore_frame_idx], dtype=np.int64)
+    if args.ignore_frame_idx:
+        print(f"[info] Ignoring frames {list(args.ignore_frame_idx)} (--ignore-frame-idx)")
 
-    frames_dir = optimization_frames_dir(args.h5_path)
-    used, tcp_px, finger_px = [], [], []
+    used, tcp_px, finger_px, confidences = [], [], [], []
     for frame_idx in fps_idx.tolist():
         tips = fingertips_for_frame(args, frame_idx, rgb_all[frame_idx])
         if tips is None:
             print(colored(f"[warn] frame {frame_idx}: VLM did not see both fingertips, skipping it", "yellow"))
             continue
-        left, right = tips
+        left, right, confidence = tips
         mid = 0.5 * (left + right)
         used.append(frame_idx)
         tcp_px.append(mid)
         finger_px.append((left, right))
-        img = draw_fingertips(rgb_all[frame_idx], left, right, mid)
-        out = frames_dir / f"{args.camera}__frame_{frame_idx:05d}__vlm.png"
-        assert cv2.imwrite(str(out), img), f"Failed to write {out}"
-    print(f"[info] VLM fingertips on {len(used)}/{fps_idx.size} frames, overlays in {colored(str(frames_dir), 'blue')}")
+        confidences.append(confidence)
+    print(f"[info] VLM fingertips on {len(used)}/{fps_idx.size} frames")
     assert len(used) >= 4, f"Need >= 4 frames with both fingertips, got {len(used)}"
 
     used_idx = np.asarray(used, dtype=np.int64)
@@ -423,10 +438,7 @@ def main(args: Args) -> None:
     tcp_world = tcp_positions_base(robot, qpos_all[used_idx], args.tcp_link)
     rays_cam = camera_rays(K, tcp_px_arr)
 
-    if args.seed_pose is not None:
-        T_seed = pose_from_xyz_wxyz(args.seed_pose)
-    else:
-        T_seed = pnp_seed(K, tcp_world, tcp_px_arr, args.pnp_ransac_reprojection_px)
+    T_seed = pnp_seed(K, tcp_world, tcp_px_arr, args.pnp_ransac_reprojection_px)
     seed_dist = np.linalg.norm(ray_residuals(T_seed, tcp_world, rays_cam), axis=1)
     print(f"[info] Seed: median ray distance {np.median(seed_dist) * 1000:.1f} mm")
 
@@ -468,17 +480,22 @@ def main(args: Args) -> None:
     #     inlier = new_inlier
 
     projected = project(K, best_T, tcp_world)
+    frames_dir = args.h5_path.parent / args.h5_path.stem / "optimization_frames__tcp_ray"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for old in frames_dir.glob(f"{args.camera}__frame_*.png"):
+        old.unlink()
     fit_overlays_rgb = []
     for i, frame_idx in enumerate(used):
         left, right = finger_px[i]
-        img = draw_fingertips(rgb_all[frame_idx], left, right, tcp_px_arr[i])
+        img = draw_fingertips(rgb_all[frame_idx], left, right, confidences[i], tcp_px_arr[i])
         p = _px(projected[i])
         cv2.drawMarker(img, p, _BLUE_BGR, cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
         label = f"FK TCP (blue): {dist[i] * 1000:.1f} mm from ray, {reproj[i]:.1f} px"
         cv2.putText(img, label, (8, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, _BLUE_BGR, 1, cv2.LINE_AA)
-        out = frames_dir / f"{args.camera}__frame_{frame_idx:05d}__fit.png"
+        out = frames_dir / f"{args.camera}__frame_{frame_idx:05d}.png"
         assert cv2.imwrite(str(out), img), f"Failed to write {out}"
         fit_overlays_rgb.append(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    print(f"[info] Fit overlays in {colored(str(frames_dir), 'blue')}")
 
     t, q_wxyz = best_T[:3, 3], mat2quat(best_T[:3, :3])
     payload = {
@@ -493,7 +510,9 @@ def main(args: Args) -> None:
         "tcp_link": args.tcp_link,
         "n_timesteps": args.n_timesteps,
         "sampled_frame_indices": fps_idx.tolist(),
+        "ignored_frame_indices": list(args.ignore_frame_idx),
         "used_frame_indices": used_idx.tolist(),
+        "vlm_confidence_left_right": [list(c) for c in confidences],
         "ray_distance_m": [float(d) for d in dist],
         "reprojection_px": [float(r) for r in reproj],
         "cost": float(np.median(dist)),
