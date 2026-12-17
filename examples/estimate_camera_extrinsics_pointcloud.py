@@ -7,7 +7,8 @@ This script does the following:
 
 At a high level, the optimization procedure runs CMA-ES to estimate the SE(3) pose (in the robot's base frame) of the
 specified camera. There are two pointclouds that we care about: pcd_real and pcd_sim. pcd_real is the measured
-pointcloud from the camera (found by projecting the depth points with the camera's intrinsic matrix). pcd_sim is a
+pointcloud from the camera (found by projecting the S2M2 stereo depth, `<camera>/left/depth_s2m2` written by
+examples/write_s2m2_depth_to_h5.py, with the camera's intrinsic matrix). pcd_sim is a
 6-view render of the robot (cameras on +X/-X/+Y/-Y/+Z/-Z looking at the workspace), fused in the robot-base frame and
 FPS-downsampled once per sampled joint configuration, then mapped into the candidate camera with T_world_cam. The cost
 is the one-sided squared nearest-neighbor distance from pcd_real to pcd_sim.
@@ -121,6 +122,9 @@ from r2st.utils import (
 # See README.md for example usage
 """
 
+# Depth the pointcloud cost unprojects: S2M2 stereo depth from examples/write_s2m2_depth_to_h5.py
+DEPTH_DATASET = "left/depth_s2m2"
+
 _CAPTURE_AXES = np.array(
     [
         [1.0, 0.0, 0.0],
@@ -156,7 +160,7 @@ class Args:
     """Camera model id for calibration lookup, e.g. 'd435'. See the README camera-model table."""
 
     depth_intrinsics_source: Literal["rgb", "depth"]
-    """Which camera-model K the h5 depth channel uses. `rgb`: color-aligned depth, unproject with color K. `depth`: native depth image, reproject into the color frame first."""
+    """Which camera-model K the h5 depth channel uses. `rgb`: color-aligned depth, unproject with color K. `depth`: native depth image, reproject into the color frame first. S2M2 depth (`left/depth_s2m2`) is aligned to `left/rgb`, so pass `rgb`."""
 
     output_path: pathlib.Path
     """YAML path to write the estimated 4x4 camera extrinsics (robot-base T camera)."""
@@ -509,7 +513,8 @@ def main(args: Args) -> None:
 
     print(f"[info] Loading RGB-D + qpos from {args.h5_path} ({args.camera}) ...")
     t0 = time.perf_counter()
-    rgb_all, depth_raw_all, qpos_all = load_demo(args.h5_path, args.camera)
+    # S2M2 stereo depth, written by examples/write_s2m2_depth_to_h5.py, not the camera's own (`left/depth_noisy`)
+    rgb_all, depth_raw_all, qpos_all = load_demo(args.h5_path, args.camera, depth_dataset=DEPTH_DATASET)
     log_elapsed(f"Loaded rgb{rgb_all.shape} depth{depth_raw_all.shape} qpos{qpos_all.shape}", t0)
 
     n_frames = rgb_all.shape[0]
@@ -693,6 +698,7 @@ def main(args: Args) -> None:
         "robot_id": args.robot_id,
         "camera_model_id": args.camera_model_id,
         "depth_intrinsics_source": args.depth_intrinsics_source,
+        "depth_dataset": DEPTH_DATASET,
         "parent_frame": "robot_base",
         "child_frame": f"{args.camera}_optical",
         "h5_path": str(args.h5_path),

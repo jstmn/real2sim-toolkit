@@ -86,6 +86,15 @@ DEPTH_INTRINSICS: dict[str, CameraIntrinsics] = {
     ),
     # ZED / ZED 2i / ZED Mini at VGA. Depth is registered to the rectified left image, so these equal the colour K
     # (the `depth_noisy` entry of the <cam>_camera_info.json panda_utils saves is identical to `left`).
+    # ZED (serial 18838) at HD720, the ZED SDK's rectified left camera (self-calibration on), 2026-12-11
+    "zed_hd720": CameraIntrinsics(
+        width=1280,
+        height=720,
+        fx=679.2291259765625,
+        fy=679.2291259765625,
+        cx=631.7294921875,
+        cy=342.25506591796875,
+    ),
     "zed_vga": CameraIntrinsics(
         width=672,
         height=376,
@@ -146,6 +155,15 @@ COLOR_INTRINSICS: dict[str, CameraIntrinsics] = {
     ),
     # Left rectified image at VGA, from the ROS camera_info that panda_utils' log_demonstration.py saves as
     # `left` in <cam>_camera_info.json next to each trajectory (rectified, so all distortion coefficients are 0).
+    # ZED (serial 18838) at HD720, the ZED SDK's rectified left camera (self-calibration on), 2026-12-11
+    "zed_hd720": CameraIntrinsics(
+        width=1280,
+        height=720,
+        fx=679.2291259765625,
+        fy=679.2291259765625,
+        cx=631.7294921875,
+        cy=342.25506591796875,
+    ),
     "zed_vga": CameraIntrinsics(
         width=672,
         height=376,
@@ -184,6 +202,7 @@ DEPTH_TO_COLOR_ROTATION: dict[str, np.ndarray] = {
         dtype=np.float64,
     ),
     "zed2i_hd720": np.eye(3, dtype=np.float64),
+    "zed_hd720": np.eye(3, dtype=np.float64),
     "zed_vga": np.eye(3, dtype=np.float64),
     "zed2i_vga": np.eye(3, dtype=np.float64),
     "zedm_vga": np.eye(3, dtype=np.float64),
@@ -193,6 +212,7 @@ DEPTH_TO_COLOR_TRANSLATION: dict[str, np.ndarray] = {
     "d435": np.array([0.0146080, -0.00004137, 0.0008026], dtype=np.float64),
     "d435_720p": np.array([0.0146080, -0.00004137, 0.0008026], dtype=np.float64),
     "zed2i_hd720": np.zeros(3, dtype=np.float64),
+    "zed_hd720": np.zeros(3, dtype=np.float64),
     "zed_vga": np.zeros(3, dtype=np.float64),
     "zed2i_vga": np.zeros(3, dtype=np.float64),
     "zedm_vga": np.zeros(3, dtype=np.float64),
@@ -217,6 +237,7 @@ assert DEPTH_INTRINSICS.keys() == DEPTH_TO_COLOR_TRANSLATION.keys(), (
 STEREO_BASELINE_M: dict[str, float] = {
     # ZED, serial 18838
     "zed_vga": 0.120,
+    "zed_hd720": 0.120,
     # ZED 2i, serial 33386243
     "zed2i_hd720": 0.119765,
     "zed2i_vga": 0.119765,
