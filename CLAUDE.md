@@ -15,6 +15,13 @@ uv run python scripts/main_sim.py ...
 uv add package_name
 ```
 
+## Working principles
+
+- **Keep it simple.** Build exactly what was asked, in the smallest form that does it. Offer extras (robustness, extra views, abstractions) in one line instead of building them.
+- **No hacks until the problem is understood.** Do not add workarounds such as outlier rejection, thresholds, retries or fallbacks to make a result look better. Show the failure (e.g. per-sample residuals, overlays) so its cause can be found first.
+- **No library code for a single caller.** Keep code used by one script in that script; move it into `src/r2st/` only once a second caller needs it.
+- **Ask before building something with several reasonable designs** (e.g. what a visualization should show). A short question is cheaper than rebuilding it.
+
 ## Code style
 
 - **Formatter**: Black, 120-char line length (`./lint.sh` runs Black + ruff)

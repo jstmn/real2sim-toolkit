@@ -6,7 +6,7 @@ import yaml
 from transforms3d.axangles import axangle2mat
 from transforms3d.quaternions import mat2quat
 
-from examples.estimate_camera_extrinsics import (
+from examples.estimate_camera_extrinsics_pointcloud import (
     _CAPTURE_AXES,
     _CAPTURE_DISTANCE_M,
     _axis_aligned_capture_poses,

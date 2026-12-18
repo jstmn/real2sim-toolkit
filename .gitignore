@@ -20,7 +20,9 @@ temp.sh
 src/r2st/FoundationPose/weights/*
 
 *.code-workspace
-thirdparty/*/
+# Everything cloned or symlinked into thirdparty/ (a trailing slash would miss symlinks)
+thirdparty/*
+!thirdparty/.gitkeep
 
 src/r2st/sam2/
 src/r2st/models/sam2.1_hiera_large.pt

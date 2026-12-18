@@ -1,4 +1,4 @@
-"""Shared camera-extrinsics calibration code for examples/estimate_camera_extrinsics.py (pointcloud cost) and
+"""Shared camera-extrinsics calibration code for examples/estimate_camera_extrinsics_pointcloud.py (pointcloud cost) and
 examples/estimate_camera_extrinsics_rgb.py (silhouette cost).
 
 Both scripts estimate the robot-base T camera pose with CMA-ES. They share the robot masks (SAM 3), demo loading,
@@ -554,10 +554,25 @@ def index_ranges_text(indices: np.ndarray) -> str:
     return ", ".join(f"{a}" if a == b else f"{a}-{b}" for a, b in zip(starts.tolist(), ends.tolist()))
 
 
-def load_demo(h5_path: pathlib.Path, camera: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return rgb, depth, and qpos, aligned by frame index (same N)."""
+def load_demo(
+    h5_path: pathlib.Path, camera: str, depth_dataset: str | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return rgb, depth, and qpos, aligned by frame index (same N). Depth is the camera's own
+    (``rgb_depth_dataset_paths``), or ``obs/sensor_data/<camera>/<depth_dataset>`` if given, e.g. ``left/depth_s2m2``
+    from examples/write_s2m2_depth_to_h5.py."""
     with h5py.File(h5_path, "r") as f:
         rgb_path, depth_path = rgb_depth_dataset_paths(f, h5_path, camera)
+        if depth_dataset is not None:
+            depth_path = f"obs/sensor_data/{camera}/{depth_dataset}"
+            assert depth_path in f, (
+                f"{h5_path}: missing {depth_path}"
+                + (" (write it with examples/write_s2m2_depth_to_h5.py)" if "s2m2" in depth_dataset else "")
+            )
+            depth_ds, rgb_ds = f[depth_path], f[rgb_path]
+            assert depth_ds.dtype == np.uint16, f"{h5_path}:{depth_path} must be uint16 mm, got {depth_ds.dtype}"
+            assert (
+                depth_ds.shape == rgb_ds.shape[:3]
+            ), f"{h5_path}:{depth_path} is {depth_ds.shape}, {rgb_path} is {rgb_ds.shape} (must be NxHxW, same N, H, W)"
         assert (
             "obs/qpos" in f
         ), f"{h5_path}: missing 'obs/qpos' (re-merge the demo with data/demonstrations/grail_xarm_july_2/merge_camera_streams.py)"
