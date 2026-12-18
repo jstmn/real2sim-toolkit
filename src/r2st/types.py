@@ -138,6 +138,83 @@ class WorkspaceBounds:
         return inside
 
 
+@dataclass(frozen=True)
+class AxisAlignedBox:
+    """Axis-aligned box spanning `[min, max]` on every axis."""
+
+    min_x_m: float
+    max_x_m: float
+    min_y_m: float
+    max_y_m: float
+    min_z_m: float
+    max_z_m: float
+
+    def __post_init__(self) -> None:
+        assert self.min_x_m < self.max_x_m, f"min_x_m {self.min_x_m} must be < max_x_m {self.max_x_m}"
+        assert self.min_y_m < self.max_y_m, f"min_y_m {self.min_y_m} must be < max_y_m {self.max_y_m}"
+        assert self.min_z_m < self.max_z_m, f"min_z_m {self.min_z_m} must be < max_z_m {self.max_z_m}"
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        """`(N,)` bool: which of the `(N, 3)` points lie inside the box (inclusive)."""
+        assert points.ndim == 2 and points.shape[1] == 3, f"points must be (N, 3), got {points.shape}"
+        lo = np.array([self.min_x_m, self.min_y_m, self.min_z_m])
+        hi = np.array([self.max_x_m, self.max_y_m, self.max_z_m])
+        return np.all((points >= lo) & (points <= hi), axis=1)
+
+
+WORKSPACE_PRIMITIVES = {"box": AxisAlignedBox, "vertical_cylinder": VerticalCylinder}
+
+
+def parse_workspace_primitive(entry: dict) -> AxisAlignedBox | VerticalCylinder:
+    """A primitive from a dict with `type` (a WORKSPACE_PRIMITIVES key) and that primitive's fields."""
+    assert "type" in entry, f"primitive {entry} has no type"
+    kind = entry["type"]
+    assert kind in WORKSPACE_PRIMITIVES, f"unknown primitive type {kind!r}; known: {sorted(WORKSPACE_PRIMITIVES)}"
+    return WORKSPACE_PRIMITIVES[kind](**{k: float(v) for k, v in entry.items() if k != "type"})
+
+
+@dataclass(frozen=True)
+class Workspace:
+    """A region built from primitives: a point is inside when it is inside at least one `additive` primitive and
+    outside every `subtractive` one."""
+
+    additive: tuple[AxisAlignedBox | VerticalCylinder, ...]
+    subtractive: tuple[AxisAlignedBox | VerticalCylinder, ...]
+
+    def __post_init__(self) -> None:
+        assert len(self.additive) > 0, "a workspace needs at least one additive primitive"
+        for p in self.additive + self.subtractive:
+            assert isinstance(p, tuple(WORKSPACE_PRIMITIVES.values())), f"unsupported primitive {p!r}"
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        """`(N,)` bool: which of the `(N, 3)` points lie inside the workspace."""
+        assert points.ndim == 2 and points.shape[1] == 3, f"points must be (N, 3), got {points.shape}"
+        inside = np.zeros(len(points), dtype=bool)
+        for p in self.additive:
+            inside |= p.contains(points)
+        for p in self.subtractive:
+            inside &= ~p.contains(points)
+        return inside
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Workspace":
+        """From `{additive: [...], subtractive: [...]}`, each primitive a dict with `type` (a WORKSPACE_PRIMITIVES key)
+        and that primitive's fields, e.g. `{type: box, min_x_m: ..., ...}`. Both keys are required (an empty list is
+        allowed for subtractive)."""
+        assert set(data) == {"additive", "subtractive"}, f"expected keys additive, subtractive; got {sorted(data)}"
+        return cls(
+            additive=tuple(parse_workspace_primitive(e) for e in data["additive"]),
+            subtractive=tuple(parse_workspace_primitive(e) for e in data["subtractive"]),
+        )
+
+    @classmethod
+    def from_yaml(cls, path: Path) -> "Workspace":
+        import yaml
+
+        assert path.is_file(), f"workspace YAML not found: {path}"
+        return cls.from_dict(yaml.safe_load(path.read_text()))
+
+
 @dataclass
 class CameraImage:
     """A single camera's observation of a scene, with a segmentation mask for one object."""

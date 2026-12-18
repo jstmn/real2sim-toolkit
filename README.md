@@ -18,15 +18,16 @@ export OPENAI_API_KEY=your_openai_api_key
 # Clone this repo with submodules (`git clone --recurse-submodules ...`), or init them after clone:
 git submodule update --init src/r2st/sam3
 
-# Clone ManiSkill and Jrl2 (required before `uv sync`)
+# Clone ManiSkill and Jrl2 (required before `uv sync --extra full`)
 git clone git@github.com:jstmn/ManiSkill.git thirdparty/ManiSkill
 git clone git@github.com:jstmn/Jrl2.git thirdparty/Jrl2
 
 # SAM 3 checkpoints are gated. Request access at https://huggingface.co/facebook/sam3
-# then authenticate after `uv sync` (which installs the local `src/r2st/sam3` package):
+# then authenticate after `uv sync --extra full` (which installs the local `src/r2st/sam3` package):
 
-# Initialize uv
-uv sync
+# Initialize uv. The base install is only the library modules (types, constants, geometry, utils); `full` adds
+# everything the examples need.
+uv sync --extra full
 uv run hf auth login
 
 # REQUIRED: Get sam3 access at https://huggingface.co/facebook/sam3
